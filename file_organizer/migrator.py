@@ -111,7 +111,8 @@ def run(
                     stats["errors"] += 1
                 else:
                     conn.execute(
-                        "UPDATE files SET migration_status='done' WHERE id=?", (row["id"],)
+                        "UPDATE files SET migration_status='done', path=? WHERE id=?",
+                        (str(dest), row["id"]),
                     )
                     stats["copied"] += 1
                     if dest_hash is not None:

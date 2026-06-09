@@ -117,22 +117,24 @@ def _exact_dedup(conn: sqlite3.Connection, dest: Path | None) -> dict:
 # Perceptual (near-duplicate) deduplication
 # ---------------------------------------------------------------------------
 
-def _compute_phash(path: Path) -> str | None:
+def _compute_phash(path: Path) -> tuple[str | None, int]:
+    """Open the image once and return (phash_hex, pixel_count)."""
     try:
         with Image.open(path) as img:
-            return str(imagehash.phash(img))
+            ph = str(imagehash.phash(img))
+            w, h = img.size
+            return ph, w * h
     except Exception:
-        return None
+        return None, 0
 
 
-def _quality_score(path: Path, size: int) -> tuple[int, int]:
-    """Higher tuple = higher quality. Primary: pixel count. Secondary: file size."""
+def _pixel_count(path: Path) -> int:
     try:
         with Image.open(path) as img:
             w, h = img.size
-            return (w * h, size)
+            return w * h
     except Exception:
-        return (0, size)
+        return 0
 
 
 def _perceptual_dedup(conn: sqlite3.Connection, threshold: int) -> dict:
@@ -141,12 +143,14 @@ def _perceptual_dedup(conn: sqlite3.Connection, threshold: int) -> dict:
 
     ext_placeholders = ",".join("?" * len(IMAGE_EXTS))
 
-    # Compute pHash for canonical images that don't have one yet
+    # ── Phase 1: compute pHash (+ cache pixel counts to avoid re-opening later) ──
     to_hash = cur.execute(
-        f"SELECT id, path FROM files WHERE status='canonical' AND phash IS NULL"
+        f"SELECT id, path, size FROM files WHERE status='canonical' AND phash IS NULL"
         f" AND extension IN ({ext_placeholders})",
         tuple(IMAGE_EXTS),
     ).fetchall()
+
+    quality_cache: dict[int, tuple[int, int]] = {}  # id -> (pixel_count, file_size)
 
     if to_hash:
         with Progress(
@@ -156,7 +160,8 @@ def _perceptual_dedup(conn: sqlite3.Connection, threshold: int) -> dict:
         ) as p:
             task = p.add_task("Computing perceptual hashes...", total=len(to_hash))
             for row in to_hash:
-                ph = _compute_phash(Path(row["path"]))
+                ph, px = _compute_phash(Path(row["path"]))
+                quality_cache[row["id"]] = (px, row["size"])
                 cur.execute("UPDATE files SET phash=? WHERE id=?", (ph, row["id"]))
                 p.advance(task)
         conn.commit()
@@ -171,7 +176,20 @@ def _perceptual_dedup(conn: sqlite3.Connection, threshold: int) -> dict:
     if len(rows) < 2:
         return stats
 
-    # Map phash → file IDs (multiple canonical files can share an exact pHash)
+    # ── Phase 2: quality-score images that were already hashed in a prior run ──
+    unscored = [row for row in rows if row["id"] not in quality_cache]
+    if unscored:
+        with Progress(
+            SpinnerColumn(), "[progress.description]{task.description}",
+            BarColumn(), MofNCompleteColumn(), TimeRemainingColumn(),
+            console=console,
+        ) as p:
+            task = p.add_task("Scoring image quality...", total=len(unscored))
+            for row in unscored:
+                quality_cache[row["id"]] = (_pixel_count(Path(row["path"])), row["size"])
+                p.advance(task)
+
+    # ── Phase 3: build BK-tree and find near-duplicate pairs ──
     phash_to_ids: dict[str, list[int]] = defaultdict(list)
     id_to_row: dict[int, sqlite3.Row] = {}
     for row in rows:
@@ -183,29 +201,31 @@ def _perceptual_dedup(conn: sqlite3.Connection, threshold: int) -> dict:
     def hamming(a: str, b: str) -> int:
         return imagehash.hex_to_hash(a) - imagehash.hex_to_hash(b)
 
-    tree = pybktree.BKTree(hamming, unique_phashes)
-
-    # Build a set of near-duplicate file ID pairs from both sources:
-    # 1. Multiple canonical files sharing the exact same pHash
-    # 2. Canonical files whose pHashes are within Hamming threshold
     edges: set[tuple[int, int]] = set()
-    for ph in unique_phashes:
-        ids = phash_to_ids[ph]
-        for i in range(len(ids)):
-            for j in range(i + 1, len(ids)):
-                edges.add((ids[i], ids[j]))
-
-        for _dist, neighbor_ph in tree.find(ph, threshold):
-            if neighbor_ph == ph:
-                continue
-            for id1 in phash_to_ids[ph]:
-                for id2 in phash_to_ids[neighbor_ph]:
-                    edges.add((min(id1, id2), max(id1, id2)))
+    with Progress(
+        SpinnerColumn(), "[progress.description]{task.description}",
+        BarColumn(), MofNCompleteColumn(), TimeRemainingColumn(),
+        console=console,
+    ) as p:
+        task = p.add_task("Building near-duplicate index...", total=len(unique_phashes))
+        tree = pybktree.BKTree(hamming, unique_phashes)
+        for ph in unique_phashes:
+            ids = phash_to_ids[ph]
+            for i in range(len(ids)):
+                for j in range(i + 1, len(ids)):
+                    edges.add((ids[i], ids[j]))
+            for _dist, neighbor_ph in tree.find(ph, threshold):
+                if neighbor_ph == ph:
+                    continue
+                for id1 in phash_to_ids[ph]:
+                    for id2 in phash_to_ids[neighbor_ph]:
+                        edges.add((min(id1, id2), max(id1, id2)))
+            p.advance(task)
 
     if not edges:
         return stats
 
-    # Union-find to get connected components from the edge set
+    # ── Phase 4: union-find → mark near-duplicates ──
     uf = _UnionFind()
     for id1, id2 in edges:
         uf.union(id1, id2)
@@ -215,7 +235,7 @@ def _perceptual_dedup(conn: sqlite3.Connection, threshold: int) -> dict:
             continue
         ranked = sorted(
             members,
-            key=lambda fid: _quality_score(Path(id_to_row[fid]["path"]), id_to_row[fid]["size"]),
+            key=lambda fid: quality_cache.get(fid, (0, id_to_row[fid]["size"])),
             reverse=True,
         )
         canonical_id = ranked[0]
